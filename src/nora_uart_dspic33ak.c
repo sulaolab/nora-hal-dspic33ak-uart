@@ -16,6 +16,7 @@
 static uint32_t g_timeout_ms[NORA_UART_INST_SUPPORTED_COUNT];
 static nora_uart_get_ms_fn g_get_ms[NORA_UART_INST_SUPPORTED_COUNT];
 static bool g_initialized[NORA_UART_INST_SUPPORTED_COUNT];
+static bool g_exact_fractional_brg[NORA_UART_INST_SUPPORTED_COUNT];
 
 /* Per-instance RX backend (defaults to polling; set from config at init). The
  * RX query/read/flush API consults this to pick the FIFO or the ISR ring. */
@@ -65,7 +66,8 @@ static nora_uart_status_t uart_check_initialized(
     nora_uart_instance_t inst);
 static uint32_t uart_calc_brg(
     uint32_t uart_clk_hz,
-    uint32_t baudrate);
+    uint32_t baudrate,
+    bool exact_fractional_brg);
 static bool uart_timeout_enabled(
     nora_uart_instance_t inst);
 static uint32_t uart_timeout_start_ms(
@@ -88,16 +90,10 @@ static bool uart_tx_irq_enable(nora_uart_instance_t inst, bool enable);
 static bool uart_rx_irq_enable(nora_uart_instance_t inst, bool enable);
 static uint8_t uart_rx_irq_get_enable(nora_uart_instance_t inst);
 
-/* ========================================================================== */
-/* Public Functions                                                           */
-/* ========================================================================== */
-
-/* -------------------------------------------------------------------------- */
-/* nora_uart_init                                                        */
-/* -------------------------------------------------------------------------- */
-nora_uart_status_t nora_uart_init(
+static nora_uart_status_t uart_init(
     nora_uart_instance_t inst,
-    const nora_uart_config_t *config)
+    const nora_uart_config_t *config,
+    bool exact_fractional_brg)
 {
     const nora_uart_dspic33ak_regs_t *r;
     nora_uart_status_t st;
@@ -131,7 +127,8 @@ nora_uart_status_t nora_uart_init(
         return st;
     }
 
-    brg = uart_calc_brg(config->uart_clk_hz, config->baudrate);
+    brg = uart_calc_brg(config->uart_clk_hz, config->baudrate,
+                        exact_fractional_brg);
     if (brg == 0u) {
         return NORA_UART_ERR_INVALID_ARG;
     }
@@ -149,7 +146,18 @@ nora_uart_status_t nora_uart_init(
 
     *r->BRG = brg;
 
-    /* TX FIFO write enable. */
+    /* TXWRE is UxSTAT<23> "TX Write Transmit Error Status" -- a sticky W1C flag the
+     * silicon raises when software writes UxTXREG while the TX FIFO is full. It is
+     * NOT a "TX FIFO write enable"; the comment here used to say that, which is
+     * wrong in a way that invites someone to conclude TX cannot work without it.
+     *
+     * So this is a write-1-to-clear of the error flag, kept explicit at the end of
+     * the register setup even though `*r->STAT = 0u` above has already cleared the
+     * whole register: it states the intent, and it is the line to look at if this
+     * init is ever reordered so that STAT is no longer wiped first. Harmless as a
+     * no-op; W1C on an already-clear bit does nothing.
+     * Same-shaped trap as the RX side, where FERR/OERR are only cleared by the
+     * documented sequence (an RXREG read), not by writing the status bit. */
     nora_uart_dspic33ak_reg_set(r->STAT, NORA_UART_DSPIC33AK_STAT_TXWRE);
 
     if (config->enable_tx) {
@@ -165,6 +173,7 @@ nora_uart_status_t nora_uart_init(
     g_timeout_ms[inst] = config->timeout_ms;
     g_get_ms[inst] = config->get_ms;
     g_initialized[inst] = true;
+    g_exact_fractional_brg[inst] = exact_fractional_brg;
     g_rx_mode[inst] = config->rx_mode;
 
     /* Async transfer model context: remember clock/baud and the TX/RX enable
@@ -212,6 +221,24 @@ nora_uart_status_t nora_uart_init(
     return NORA_UART_OK;
 }
 
+/* ========================================================================== */
+/* Public Functions                                                           */
+/* ========================================================================== */
+
+nora_uart_status_t nora_uart_init(
+    nora_uart_instance_t inst,
+    const nora_uart_config_t *config)
+{
+    return uart_init(inst, config, false);
+}
+
+nora_uart_status_t nora_uart_init_exact_fractional_brg(
+    nora_uart_instance_t inst,
+    const nora_uart_config_t *config)
+{
+    return uart_init(inst, config, true);
+}
+
 /* -------------------------------------------------------------------------- */
 /* nora_uart_deinit                                                      */
 /* -------------------------------------------------------------------------- */
@@ -248,6 +275,7 @@ nora_uart_status_t nora_uart_deinit(
     g_timeout_ms[inst] = 0u;
     g_get_ms[inst] = 0;
     g_initialized[inst] = false;
+    g_exact_fractional_brg[inst] = false;
     g_rx_mode[inst] = NORA_UART_RX_MODE_POLLING;
 
     /* Drop async transfer model state. */
@@ -513,9 +541,42 @@ nora_uart_status_t nora_uart_rx_status_get(
         status->tx_collision_count      = isr_status.tx_collision_count;
         status->rx_ring_overflow_count  = isr_status.rx_ring_overflow_count;
         status->rx_max_drain_count      = isr_status.rx_max_drain_count;
+        status->rx_integrity_fault_count = isr_status.rx_integrity_fault_count;
     }
 
     return NORA_UART_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* nora_uart_rx_ring_overflow_count                                           */
+/* -------------------------------------------------------------------------- */
+uint32_t nora_uart_rx_ring_overflow_count(
+    nora_uart_instance_t inst)
+{
+    if (uart_check_initialized(inst) != NORA_UART_OK) {
+        return 0u;
+    }
+    if (g_rx_mode[inst] != NORA_UART_RX_MODE_ISR_RING) {
+        return 0u;   /* polling backend keeps no ring, so nothing can overflow */
+    }
+
+    return nora_uart_dspic33ak_rx_isr_ring_overflow_count(inst);
+}
+
+/* -------------------------------------------------------------------------- */
+/* nora_uart_rx_integrity_fault_count                                         */
+/* -------------------------------------------------------------------------- */
+uint32_t nora_uart_rx_integrity_fault_count(
+    nora_uart_instance_t inst)
+{
+    if (uart_check_initialized(inst) != NORA_UART_OK) {
+        return 0u;
+    }
+    if (g_rx_mode[inst] != NORA_UART_RX_MODE_ISR_RING) {
+        return 0u;   /* polling backend keeps no counters */
+    }
+
+    return nora_uart_dspic33ak_rx_isr_integrity_fault_count(inst);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -676,7 +737,7 @@ nora_uart_status_t nora_uart_set_baudrate(
         return NORA_UART_ERR_BUSY;
     }
 
-    brg = uart_calc_brg(uart_clk_hz, baudrate);
+    brg = uart_calc_brg(uart_clk_hz, baudrate, g_exact_fractional_brg[inst]);
     if (brg == 0u) {
         return NORA_UART_ERR_INVALID_ARG;
     }
@@ -1058,7 +1119,8 @@ static nora_uart_status_t uart_check_initialized(
 /* -------------------------------------------------------------------------- */
 static uint32_t uart_calc_brg(
     uint32_t uart_clk_hz,
-    uint32_t baudrate)
+    uint32_t baudrate,
+    bool exact_fractional_brg)
 {
     uint64_t div;
 
@@ -1067,7 +1129,9 @@ static uint32_t uart_calc_brg(
     }
 
     /*
-     * Fractional mode: BRG = round(uart_clk_hz / baudrate) - 1.
+     * Fractional mode uses BRG = round(F_UART / baud) (DS70005591D Eq. 20-3
+     * and DS70005663A Eq. 21-3). AK1024 already uses this calculation by
+     * default. Other devices keep their historical offset unless requested.
      * 64-bit math avoids overflow on faster clocks.
      */
     div = ((uint64_t)uart_clk_hz + ((uint64_t)baudrate / 2u)) /
@@ -1076,7 +1140,12 @@ static uint32_t uart_calc_brg(
         return 0u;
     }
 
-    return (uint32_t)(div - 1u);
+#if defined(__dsPIC33AK1024MPS614__)
+    (void)exact_fractional_brg;
+    return (uint32_t)div;
+#else
+    return exact_fractional_brg ? (uint32_t)div : (uint32_t)(div - 1u);
+#endif
 }
 
 /* -------------------------------------------------------------------------- */
