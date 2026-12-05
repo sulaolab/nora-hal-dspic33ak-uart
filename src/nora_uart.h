@@ -86,8 +86,8 @@ typedef enum {
  * per-instance arrays. The enum, the API and every prototype are unchanged;
  * instances at or above the count report themselves absent
  * (nora_uart_is_present() == false) rather than being silently accepted, so the
- * narrowing cannot turn into an out-of-range write. See
- * board/uart/nora_uart_conf.h for this product's value and the reasoning.
+ * narrowing cannot turn into an out-of-range write. The integrator may supply
+ * nora_uart_conf.h to choose a smaller instance count.
  */
 #if !defined( NORA_UART_INST_SUPPORTED_COUNT )
 #  if defined( __has_include )
